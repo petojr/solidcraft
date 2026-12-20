@@ -1,0 +1,71 @@
+# Standalone diagnostic for a single disposable branch of the fork.
+name: Observe Linux Clippy
+'on':
+  push:
+    branches: [diagnostics/fillet-clippy]
+permissions:
+  contents: read
+jobs:
+  clippy:
+    if: github.repository == 'petojr/solidcraft'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 59b89e027761de70fe077741a38c7eeb8ef8419b
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          key: native-clippy
+          cache-targets: 'false'
+          save-if: 'false'
+      - name: Run the original command and stream resource use
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -u - <<'PY'
+          import json, os, pathlib, subprocess, time
+
+          def sample():
+              stats = {"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+              for path in {".", "/tmp"}:
+                  disk = os.statvfs(path)
+                  stats[path] = {"MiB_free": disk.f_bavail * disk.f_frsize // 1048576,
+                                 "inodes_free": disk.f_favail}
+              mem = pathlib.Path("/proc/meminfo")
+              if mem.is_file():
+                  for row in mem.read_text().splitlines():
+                      key, _, val = row.partition(":")
+                      if key in ("MemAvailable", "SwapFree", "SwapTotal"):
+                          stats[key + "_KiB"] = int(val.split()[0])
+              for name in ("memory.current", "memory.max", "memory.peak", "memory.events"):
+                  p = pathlib.Path("/sys/fs/cgroup") / name
+                  if p.is_file():
+                      stats[name] = p.read_text().strip()
+              print("resources", json.dumps(stats, sort_keys=True))
+
+          def report():
+              try:
+                  sample()
+              except OSError as err:
+                  print("Resource sample unavailable", err)
+
+          print("Cargo jobs", os.getenv("CARGO_BUILD_JOBS", "default"), "CPUs", os.cpu_count())
+          report()
+          cmd = "cargo clippy --workspace --all-targets --profile ci --locked -- -D warnings"
+          with subprocess.Popen(cmd.split()) as job:
+              while True:
+                  try:
+                      status = job.wait(timeout=10)
+                      break
+                  except subprocess.TimeoutExpired:
+                      report()
+          report()
+          raise SystemExit(status if status >= 0 else 128 - status)
+          PY
