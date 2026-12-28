@@ -46674,6 +46674,118 @@ fn chord_rounds_at_the_crossing_of_two_crossed_cylinders_are_refused_in_words() 
     assert!(cube.check(CheckLevel::All).unwrap().is_valid());
 }
 
+/// On the R5 ramp the two straight seams occur at Y = -3.4645 and -3.0222.
+/// The R1.5 ball reaches them at -2.4038 and -3.1714, in reverse order.
+/// At R8 the lower pair keeps its original order.
+#[test]
+fn transverse_seams_transfer_both_contacts_to_planes() {
+    for lower in [5., 8.] {
+        for reverse in [false, true] {
+            check_transverse_seams(lower, reverse);
+        }
+    }
+}
+
+fn transverse_prism(points: &[[f64; 3]], axis: [f64; 3], len: f64) -> Body {
+    let lines: Vec<_> = points
+        .iter()
+        .zip(points.iter().cycle().skip(1))
+        .map(|(&start, &end)| Curve::Line { start, end })
+        .collect();
+    extrude(&lines, axis, len, 0., DraftCorner::default(), true).unwrap()
+}
+
+fn check_transverse_seams(lower_radius: f64, reverse: bool) {
+    use solidcore_ops::{boolean::boolean, BooleanOp::Intersect};
+    all_fixes();
+    let y = -2.;
+    let z = 20.;
+    let yz = transverse_prism(
+        &[
+            [-15., -30., -65.],
+            [-15., 30., -65.],
+            [-15., 30., 65.],
+            [-15., -30., 65.],
+            [-15., -30., 48.],
+            [-15., y, z],
+            [-15., y, -z],
+            [-15., -30., -48.],
+        ],
+        [1., 0., 0.],
+        40.,
+    );
+    let xy = transverse_prism(
+        &[
+            [-15., -30., -75.],
+            [10.2, -30., -75.],
+            [15., -6., -75.],
+            [11.4, 30., -75.],
+            [-15., 30., -75.],
+        ],
+        [0., 0., 1.],
+        150.,
+    );
+
+    let round = |body: &Body, point, r| {
+        blend(
+            body,
+            Blend::Round,
+            &[edge_at(body, point)],
+            &[r],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap()
+    };
+    round(&xy, [15., -6., 0.], 20.);
+
+    // Round before intersecting so the earlier fillets have square ends.
+    for (level, radius) in [(z, 5.), (-z, lower_radius)] {
+        round(&yz, [0., y, level], radius);
+    }
+    let q = boolean(yz, xy, Intersect).unwrap().unwrap();
+    let before = volume(&q);
+    let seed = edge_at(&q, [14.6, y, 0.]);
+    let mut ids = tangent_chain(&q, None, &[seed], &[], 2_f64.to_radians())
+        .unwrap()
+        .members;
+    assert_eq!(ids.len(), 9);
+    if reverse {
+        ids.reverse();
+    }
+    let made = solidcore_ops::blend_with_turns(
+        &q,
+        Blend::Round,
+        &ids,
+        &[1.5; 9],
+        &[],
+        &[],
+        Corners::Filled,
+        BlendOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(made.made.len(), 9);
+
+    assert!(q.check(CheckLevel::All).unwrap().is_valid());
+    assert!(volume(&q) < before);
+    let cx = 14.4 + 0.05 - 1.5 * 1.01_f64.sqrt();
+    edge_at(&q, [cx, -2., 0.]);
+    edge_at(&q, [-15., 30., 0.]);
+    // Inside the reversed interval both contacts are on planes. Offset
+    // x + 0.1 y = 14.4 and y + |z| = 18, then project back to each.
+    let station = -2.75;
+    let x = 14.4 - 0.1 * station - 1.5 * 1.01_f64.sqrt();
+    let h = 18. - station + 1.5 * 2_f64.sqrt();
+    let wall = 1.5 / 1.01_f64.sqrt();
+    let ramp = 1.5 / 2_f64.sqrt();
+    for sign in [1., -1.] {
+        if sign > 0. || lower_radius == 5. {
+            edge_at(&q, [x + wall, station + 0.1 * wall, sign * h]);
+            edge_at(&q, [x, station - ramp, sign * (h - ramp)]);
+        }
+    }
+}
+
 /// A planar link between two tangent bends. The R20 wall and R5 ramp
 /// change support at y = -9.603 and -9.024 respectively. The ball centre
 /// reaches them at -9.172 and -9.377 for R1.5, in the opposite order.

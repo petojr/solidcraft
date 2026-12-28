@@ -1739,6 +1739,33 @@ fn c2_sort_points(
     use crate::math::{BIG_DOUBLE, EFF_ZERO};
     crate::profile::profile_scope!(cx.k, "blend::solver::sort_points");
 
+    // When both contacts move from cylinders to planes the new UVs
+    // are unrelated to the edge's cylindrical trim. With only a start
+    // and an end, c1_collect_points already has the rail's direction.
+    if ops.solver().crossed_seams.is_some()
+        && st
+            .base_surfaces
+            .iter()
+            .all(|s| matches!(s.kind(), SurfaceKind::Plane(_)))
+    {
+        if let [TsRef::Vertexuse(a), TsRef::Vertexuse(b)] = pass.all.as_slice() {
+            use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+            let orientation = |vu| {
+                let brep = cx.fillets.brep();
+                let edgeuse = crate::topology::vertexuse::edgeuse(brep, vu)?
+                    .ok_or_else(|| invalid("rail vertex use without edge use"))?;
+                eu::orientation(brep, edgeuse)
+            };
+            if orientation(*a)? == OrientType::Same && orientation(*b)? == OrientType::Opposite {
+                for &r in &pass.all {
+                    st.store.get_mut(cx.fillets, r)?.curve_parameter = -BIG_DOUBLE;
+                    st.tsect_pnts.push(r);
+                }
+                return Ok(());
+            }
+        }
+    }
+
     // UVPos(lWhichSurf) (upstream indexes past the pair for other values)
     let srf = c2_srf_index(which_surf)?;
     let approx_tol_3d = ops.solver().approx_tol_3d;

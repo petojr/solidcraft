@@ -3792,7 +3792,7 @@ fn end_inset_clear_of(
             ctx.hi - delta
         };
         let q = ctx.curve.evaluate_point(k, t_in)?;
-        // The old plane continues under a transferred rail. Measure
+        // The old support continues under a transferred rail. Measure
         // clearance from its trimmed boundary, as for the interior.
         if let Some(seam) = ctx.transferred.filter(|_| ctx.orig_face == Some(other)) {
             let point = RailPiece {
@@ -3834,8 +3834,15 @@ fn end_inset_clear_of(
             else {
                 return Ok(None);
             };
+            // The plane can be on either side of the tangent seam. On
+            // transfer to a plane it is the new face that carries the stub.
+            let plane = if matches!(ctx.surface.kind(), SurfaceKind::Plane(_)) {
+                ctx.face
+            } else {
+                other
+            };
             let Some(normal) =
-                crate::blend::carried_face::plane_normal(k, target, other, ctx.tolerance)?
+                crate::blend::carried_face::plane_normal(k, target, plane, ctx.tolerance)?
             else {
                 return Ok(None);
             };
@@ -4530,9 +4537,45 @@ fn coaxial_ellipse_distance_lower_bound(a: &Curve, b: &Curve) -> Option<f64> {
     lower.is_finite().then_some(lower.max(0.0))
 }
 
-/// At a short straight link the two planar contacts may reach their respective
-/// smooth seams in reverse order. Between these stations both contacts lie
-/// on the neighbouring supports. The trace still has to pass the rail checks.
+/// A straight seam joining a cylinder to a plane. The centres of balls
+/// touching the seam lie on the segment translated by the signed offset.
+#[derive(Clone, Copy)]
+struct Generator {
+    start: Point3,
+    end: Point3,
+    normal: Vec3,
+    shift: Vec3,
+}
+
+/// For transverse generators the coordinate along their common normal
+/// is constant on each line. Compare their separation before and after
+/// offsetting. Reversing either chord changes both signs together.
+/// Each shifted segment must also cross the opposite offset plane inside
+/// its trim. The rail checks still have to establish containment.
+fn transverse_reversal(a: Generator, b: Generator, tol: f64) -> bool {
+    let u = a.end - a.start;
+    let v = b.end - b.start;
+    let (Ok(x), Ok(y)) = (u.unitize(), v.unitize()) else {
+        return false;
+    };
+    if x.dot(y).abs() * u.length().max(v.length()) > tol {
+        return false;
+    }
+    let across = x.cross(y);
+    let delta = b.start - a.start;
+    let before = delta.dot(across);
+    let after = (delta + (b.shift - a.shift)).dot(across);
+    let crosses = |line: Generator, plane: Generator| {
+        let d = (line.start - plane.start) + (line.shift - plane.shift);
+        let first = d.dot(plane.normal);
+        let last = (d + (line.end - line.start)).dot(plane.normal);
+        first.abs() > tol && last * first.signum() < -tol
+    };
+    before.abs() > tol && after * before.signum() < -tol && crosses(a, b) && crosses(b, a)
+}
+
+/// At a short link the contacts may reach their smooth seams in reverse
+/// order. Between the two stations both roll on the neighbouring supports.
 fn crossed_contacts(
     k: &Kernel,
     b: &mut Brep,
@@ -4553,19 +4596,27 @@ fn crossed_contacts(
     ) else {
         return Ok(None);
     };
-    let Some(section) = crate::blend::fillet_tangent_rollover::planar_section(
+    let section = crate::blend::fillet_tangent_rollover::planar_section(
         k,
         b,
         link.edge,
         link.faces,
         link.offsets,
-    )?
-    else {
-        return Ok(None);
-    };
+    )?;
+    if section.is_none() {
+        for f in link.faces {
+            let Some(surface) = crate::topology::face::p2::surface(b, f)? else {
+                return Ok(None);
+            };
+            if !matches!(surface.kind(), SurfaceKind::Cone(c) if c.is_cylinder()) {
+                return Ok(None);
+            }
+        }
+    }
     let mut plan = [None, None];
     let mut stations = [0.; 2];
-    for (station, v) in stations.iter_mut().zip([a, z]) {
+    let mut generators = [None; 2];
+    for ((station, generator), v) in stations.iter_mut().zip(&mut generators).zip([a, z]) {
         let incident = crate::topology::vertex::edges(b, v, None)?;
         if incident.len() != 3 {
             return Ok(None);
@@ -4609,12 +4660,6 @@ fn crossed_contacts(
             return Ok(None);
         };
 
-        let Some(contact) = section.contact(rail, offset) else {
-            return Ok(None);
-        };
-        let Ok(dir) = (contact - section.m).unitize() else {
-            return Ok(None);
-        };
         let Some(curve) = edge::curve(b, seam)? else {
             return Ok(None);
         };
@@ -4625,19 +4670,41 @@ fn crossed_contacts(
         else {
             return Ok(None);
         };
-        let u = (start - contact).dot(dir);
-        let w = (end - contact).dot(dir);
-        if !(u.min(w) < -b.tolerance() && u.max(w) > b.tolerance()) {
-            return Ok(None);
-        }
-        let point = start + (end - start) * (u / (u - w));
-        *station = (point - section.m).dot(section.d);
-
         let Some(surface) = crate::topology::face::p2::surface(b, face)? else {
             return Ok(None);
         };
         let signed = if opposite_normals { -offset } else { offset };
         let domain = surface.natural_uv_domain_with_nurb(k)?;
+        let point = if let Some(section) = &section {
+            let Some(contact) = section.contact(rail, offset) else {
+                return Ok(None);
+            };
+            let Ok(dir) = (contact - section.m).unitize() else {
+                return Ok(None);
+            };
+            let u = (start - contact).dot(dir);
+            let w = (end - contact).dot(dir);
+            if !(u.min(w) < -b.tolerance() && u.max(w) > b.tolerance()) {
+                return Ok(None);
+            }
+            let point = start + (end - start) * (u / (u - w));
+            *station = (point - section.m).dot(section.d);
+
+            point
+        } else {
+            if !matches!(surface.kind(), SurfaceKind::Plane(_)) {
+                return Ok(None);
+            }
+            let normal =
+                surface.evaluate_normal(k, domain.mid(), KnotSide::Left, KnotSide::Left)?;
+            *generator = Some(Generator {
+                start,
+                end,
+                normal,
+                shift: normal * signed,
+            });
+            start + (end - start) * 0.5
+        };
         let drop =
             surface.drop_point::<NoObject>(k, point, &domain, &DropPointOptions::default())?;
         if !drop.success {
@@ -4655,8 +4722,14 @@ fn crossed_contacts(
     let [Some(left), Some(right)] = plan else {
         return Ok(None);
     };
-    let along = (section.ends[1] - section.ends[0]).dot(section.d).signum();
-    let reversed = (stations[0] - stations[1]) * along > b.tolerance();
+    let reversed = if let Some(section) = section {
+        let along = (section.ends[1] - section.ends[0]).dot(section.d).signum();
+        (stations[0] - stations[1]) * along > b.tolerance()
+    } else if let [Some(first), Some(last)] = generators {
+        transverse_reversal(first, last, b.tolerance())
+    } else {
+        return Ok(None);
+    };
     if left.0.face == right.0.face || !reversed {
         return Ok(None);
     }
@@ -4721,6 +4794,49 @@ fn clear_of_seam(
 mod tests {
     use super::*;
     use crate::surface::surface::SurfaceKind;
+
+    #[test]
+    fn transverse_order_needs_two_trimmed_crossings() {
+        let tol = 1e-5;
+        let ramp = Generator {
+            start: Point3::new(-4., 0., 0.),
+            end: Point3::new(4., 0., 0.),
+            normal: Vec3::new(0., 0.6, 0.8),
+            shift: Vec3::new(0., 0.6, 0.8),
+        };
+        let wall = Generator {
+            start: Point3::new(0., 1., -4.),
+            end: Point3::new(0., 1., 4.),
+            normal: Vec3::new(0.8, -0.6, 0.),
+            shift: Vec3::new(0.8, -0.6, 0.),
+        };
+        // At radius one the seams move 0.6 each across a gap of one.
+        assert!(transverse_reversal(ramp, wall, tol));
+        let back = Generator {
+            start: wall.end,
+            end: wall.start,
+            ..wall
+        };
+        assert!(transverse_reversal(back, ramp, tol));
+        // Half the radius keeps the order. Exactly meeting is not a reversal.
+        for radius in [0.5, 1. / 1.2] {
+            let shifted = |g: Generator| Generator {
+                shift: g.normal * radius,
+                ..g
+            };
+            assert!(!transverse_reversal(shifted(ramp), shifted(wall), tol));
+        }
+        let short = Generator {
+            start: Point3::new(0., 1., 2.),
+            ..wall
+        };
+        assert!(!transverse_reversal(ramp, short, tol));
+        let skew = Generator {
+            end: Point3::new(1., 1., 4.),
+            ..wall
+        };
+        assert!(!transverse_reversal(ramp, skew, tol));
+    }
 
     /// A cylinder's offset toward its axis folds past its radius, and away from it never: the
     /// bound proves the offset regular at 4.5 toward the axis of a radius 5 cylinder and away
